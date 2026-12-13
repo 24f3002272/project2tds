@@ -11,7 +11,9 @@ log = logging.getLogger("agent")
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 TG_SESSION = os.environ["TG_SESSION"]
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")  # check aistudio for current free models
+# Tried in order; falls through on 404 (model unavailable) or 429 (rate limit).
+MODELS = [m for m in [os.environ.get("GEMINI_MODEL", "").strip(), "gemini-3.6-flash",
+                      "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash"] if m]
 BOT = "tdsiitmbot"
 GROUP = os.environ.get("P2_GROUP", "").strip()
 if GROUP.lstrip("-").isdigit():
@@ -85,6 +87,21 @@ def send_message(text: str) -> str:
 TOOLS = [run_python, run_shell, fetch_url, send_message]
 
 
+def gen(contents, config):
+    last = None
+    for m in MODELS:
+        try:
+            r = ai.models.generate_content(model=m, contents=contents, config=config)
+            log.info("model ok: %s", m)
+            return r
+        except genai.errors.ClientError as e:
+            last = e
+            log.info("model %s failed: code %s", m, getattr(e, "code", "?"))
+            if getattr(e, "code", None) not in (404, 429, 400, 403):
+                raise
+    raise last
+
+
 def agent_once(parts, feedback):
     parts = list(parts)
     if feedback:
@@ -92,7 +109,7 @@ def agent_once(parts, feedback):
     cfg = types.GenerateContentConfig(
         system_instruction=SYSTEM, tools=TOOLS, temperature=0.2,
         automatic_function_calling=types.AutomaticFunctionCallingConfig(maximum_remote_calls=15))
-    r = ai.models.generate_content(model=MODEL, contents=parts, config=cfg)
+    r = gen(parts, cfg)
     return (r.text or "").strip()
 
 
@@ -102,7 +119,7 @@ def verify(task, draft):
               "Re-compute anything computable with the tools. "
               "Answer with PASS or FAIL as the first word, then a short reason.")
     cfg = types.GenerateContentConfig(tools=TOOLS, temperature=0.0)
-    r = ai.models.generate_content(model=MODEL, contents=prompt, config=cfg)
+    r = gen(prompt, cfg)
     t = (r.text or "").strip()
     return t.upper().startswith("PASS"), t
 
@@ -125,6 +142,14 @@ def solve_sync(parts, task_text, deadline):
 
 
 async def handle(msg):
+    try:
+        await _handle(msg)
+    except Exception:
+        log.exception("handle failed for msg %s", msg.id)
+
+
+async def _handle(msg):
+    log.info("handling msg %s", msg.id)
     if msg.id in seen:
         return
     seen.add(msg.id)
@@ -147,8 +172,8 @@ async def handle(msg):
     deadline = time.time() + BUDGET
     try:
         answer = await asyncio.wait_for(asyncio.to_thread(solve_sync, parts, text, deadline), BUDGET + 20)
-    except Exception as e:
-        log.info("solve failed: %s", type(e).__name__)
+    except Exception:
+        log.exception("solve failed")
         return
     if not answer or answer.strip() == "NOOP":
         log.info("no reply needed for msg %s", msg.id)
@@ -190,6 +215,7 @@ async def main():
             recent_group.append(f"{name}: {(event.raw_text or '')[:400]}")
             return
         chat = await event.get_chat()
+        log.info("incoming message from @%s (chat id %s)", getattr(chat, "username", None), event.chat_id)
         if (getattr(chat, "username", "") or "").lower() == BOT:
             asyncio.create_task(handle(event.message))
 
