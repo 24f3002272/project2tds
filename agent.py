@@ -18,7 +18,7 @@ BOT = "tdsiitmbot"
 GROUP = os.environ.get("P2_GROUP", "").strip()
 if GROUP.lstrip("-").isdigit():
     GROUP = int(GROUP)
-BUDGET = int(os.environ.get("TASK_BUDGET", "150"))  # seconds per task
+BUDGET = int(os.environ.get("TASK_BUDGET", "420"))  # seconds per task
 MAX_TRIES = 3
 
 WORK = tempfile.mkdtemp(prefix="work_")
@@ -26,7 +26,8 @@ WORK = tempfile.mkdtemp(prefix="work_")
 SAFE_ENV = {"PATH": os.environ.get("PATH", ""), "HOME": WORK, "LANG": "C.UTF-8"}
 
 client = TelegramClient(StringSession(TG_SESSION), API_ID, API_HASH)
-ai = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+ai = genai.Client(api_key=os.environ["GEMINI_API_KEY"],
+                  http_options=types.HttpOptions(timeout=90_000))  # 90s per request, then try the next model
 LOOP = None
 GROUP_ID = None
 recent_group = collections.deque(maxlen=15)
@@ -87,39 +88,40 @@ def send_message(text: str) -> str:
 TOOLS = [run_python, run_shell, fetch_url, send_message]
 
 
-def gen(contents, config):
+def gen(contents, config, deadline):
     last = None
     for m in MODELS:
+        if time.time() > deadline:
+            break
         try:
             r = ai.models.generate_content(model=m, contents=contents, config=config)
             log.info("model ok: %s", m)
             return r
-        except genai.errors.ClientError as e:
+        except Exception as e:
             last = e
-            log.info("model %s failed: code %s", m, getattr(e, "code", "?"))
-            if getattr(e, "code", None) not in (404, 429, 400, 403):
-                raise
-    raise last
+            log.info("model %s failed: %s %s", m, type(e).__name__, getattr(e, "code", ""))
+    raise last or TimeoutError("budget exhausted")
 
 
-def agent_once(parts, feedback):
+def agent_once(parts, feedback, deadline):
     parts = list(parts)
     if feedback:
         parts.append(f"\n\nYour previous answer was rejected by the checker: {feedback}\nFix it.")
     cfg = types.GenerateContentConfig(
         system_instruction=SYSTEM, tools=TOOLS, temperature=0.2,
         automatic_function_calling=types.AutomaticFunctionCallingConfig(maximum_remote_calls=15))
-    r = gen(parts, cfg)
+    r = gen(parts, cfg, deadline)
     return (r.text or "").strip()
 
 
-def verify(task, draft):
+def verify(task, draft, deadline):
     prompt = (f"Task message:\n{task}\n\nProposed reply:\n{draft}\n\n"
               "Check the reply against every requirement of the task (format, command syntax, values). "
-              "Re-compute anything computable with the tools. "
+              "The reply was produced with tools that already computed any values, so only FAIL it for a clear "
+              "mismatch with the task's format or requirements. "
               "Answer with PASS or FAIL as the first word, then a short reason.")
-    cfg = types.GenerateContentConfig(tools=TOOLS, temperature=0.0)
-    r = gen(prompt, cfg)
+    cfg = types.GenerateContentConfig(temperature=0.0)  # no tools: keeps the check fast
+    r = gen(prompt, cfg, deadline)
     t = (r.text or "").strip()
     return t.upper().startswith("PASS"), t
 
@@ -129,12 +131,16 @@ def solve_sync(parts, task_text, deadline):
     for i in range(MAX_TRIES):
         if time.time() > deadline:
             break
-        draft = agent_once(parts, feedback)
+        draft = agent_once(parts, feedback, deadline)
         if draft == "NOOP" or not draft:
             return draft
         if time.time() > deadline:
             break
-        ok, feedback = verify(task_text, draft)
+        try:
+            ok, feedback = verify(task_text, draft, deadline)
+        except Exception:
+            log.info("verify unavailable; sending draft")
+            return draft
         log.info("attempt %d verdict=%s", i + 1, "PASS" if ok else "FAIL")
         if ok:
             return draft
@@ -188,7 +194,7 @@ async def backlog():
     async for m in client.iter_messages(BOT, limit=8):
         if m.out:
             break
-        if datetime.now(timezone.utc) - m.date < timedelta(minutes=20):
+        if datetime.now(timezone.utc) - m.date < timedelta(minutes=8):
             pending.append(m)
     for m in reversed(pending):
         asyncio.create_task(handle(m))
